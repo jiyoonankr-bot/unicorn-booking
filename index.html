@@ -12,22 +12,18 @@
 
   // ── Firebase 설정 (직접 채워넣으세요) ──────────────
   const firebaseConfig = {
-    apiKey: "AIzaSyCoietTJaa5VMCp84HFb4zEPJBshKLQ8f0",
-    authDomain: "unicorn-booking-39da6.firebaseapp.com",
-    projectId: "unicorn-booking-39da6",
-    storageBucket: "unicorn-booking-39da6.firebasestorage.app",
-    messagingSenderId: "321266129675",
-    appId: "1:321266129675:web:5a285877a7498f477a600e"
+    apiKey: "여기에_입력",
+    authDomain: "여기에_입력",
+    projectId: "여기에_입력",
+    storageBucket: "여기에_입력",
+    messagingSenderId: "여기에_입력",
+    appId: "여기에_입력"
   };
-
 
   const app = initializeApp(firebaseConfig);
   const db = getFirestore(app);
 
-  // ── 주소·주차 안내 (여기서 수정하세요) ──────────────
-  const BOOKING_NOTICE = `<div style="background:#FFF8E6;border:1px solid #F0D890;border-radius:10px;padding:14px;margin-top:14px;font-size:12.5px;line-height:1.75;color:#6B5A20"><div style="font-weight:700;margin-bottom:6px">[촬영 예약 확정 안내]</div>촬영 예약 신청 후 담당자가 일정을 확인하여 촬영 전용 단톡방으로 초대드리며, 확정된 일정 및 세부 사항을 안내드립니다.<br><br>촬영 단톡방에 초대되기 전까지는 예약이 확정된 상태가 아니므로, 반드시 확정 안내를 받으신 후 방문 부탁드립니다.<br><br>예약 신청 순서에 따라 순차적으로 안내드리고 있으니, 확정 안내까지 조금만 기다려 주시면 감사하겠습니다.</div>`;
-  const STUDIO_ADDRESS = '서울특별시 마포구 서교동 351-11 이혜빌딩 3층';
-  const PARKING_INFO = '근처 경남주차장이 유료로 운영되고 있으니 이용해주세요.';
+  const BOOKING_NOTICE = `<div style="background:#FFF8E6;border:1px solid #F0D890;border-radius:10px;padding:14px;margin-top:14px;font-size:12.5px;line-height:1.75;color:#6B5A20"><div style="font-weight:700;margin-bottom:6px">[촬영 예약 확정 안내]</div>촬영 예약 신청 후 담당자가 일정을 확인하여 촬영 전용 단톡방으로 초대드리며, 확정된 일정 및 세부 사항을 안내드립니다.<br>촬영 단톡방에 초대되기 전까지는 예약이 확정된 상태가 아니므로, 반드시 확정 안내를 받으신 후 방문 부탁드립니다.<br>예약 신청 순서에 따라 순차적으로 안내드리고 있으니, 확정 안내까지 조금만 기다려 주시면 감사하겠습니다.</div>`;
 
   const STORE_COL = 'submissions';
   const SLOTS_COL = 'slots';
@@ -287,15 +283,39 @@
     } finally { showLoading(false); }
   };
 
+  // ── 예약 가능 시작일: 영업일 기준 N일 뒤부터 (토·일·공휴일 제외) ──
+  const LEAD_BUSINESS_DAYS = 2;
+  const FIXED_HOLIDAYS = ['01-01','03-01','05-05','06-06','08-15','10-03','10-09','12-25']; // 매년 같은 날짜 공휴일
+  let extraHolidays = new Set(); // 관리자가 등록한 휴일 (settings/holidays)
+  const ymdStr = d => d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+  const isHolidayDate = d => d.getDay()===0 || d.getDay()===6 || FIXED_HOLIDAYS.includes(ymdStr(d).slice(5)) || extraHolidays.has(ymdStr(d));
+  function earliestBookableKey() {
+    const d = new Date(); d.setHours(0,0,0,0);
+    let n = 0;
+    while (n < LEAD_BUSINESS_DAYS) { d.setDate(d.getDate()+1); if (!isHolidayDate(d)) n++; }
+    return ymdStr(d);
+  }
+  async function loadHolidays() {
+    try {
+      const snap = await getDoc(doc(db, 'settings', 'holidays'));
+      extraHolidays = new Set(snap.exists() ? (snap.data().dates || []) : []);
+    } catch(e) { console.warn('holiday load error:', e); }
+  }
+
   async function loadOpenSlots() {
+    await loadHolidays();
+    const minKey = earliestBookableKey();
     const allSlots = await getAllSlots();
     const allData = await getAllSubmissions();
     const bookedSlotIds = new Set(
       Object.values(allData).filter(r => r.booking?.slotId && !r.booking.cancelledAt).map(r => r.booking.slotId)
     );
+    // 예약 가능 시작일 이전 슬롯은 실제로 마감 처리
+    const toClose = Object.values(allSlots).filter(s => s.open && s.date < minKey);
+    for (const s of toClose) { s.open = false; try { await saveSlot(s.id, s); } catch(e) { console.warn(e); } }
     openSlots = {};
     Object.values(allSlots).forEach(s => {
-      if (!s.open || bookedSlotIds.has(s.id)) return;
+      if (!s.open || bookedSlotIds.has(s.id) || s.date < minKey) return;
       if (!openSlots[s.date]) openSlots[s.date] = [];
       openSlots[s.date].push(s);
     });
@@ -382,6 +402,8 @@
 
   window.confirmBook = async function() {
     closeModal();
+    await loadHolidays();
+    if (selSlot?.date && selSlot.date < earliestBookableKey()) { alert('이 날짜는 현재 예약할 수 없습니다. 다른 날짜를 선택해 주세요.'); await loadOpenSlots(); renderCal(); return; }
     const dateStr = calY+'년 '+MONTHS[calM]+' '+selDay+'일';
     showLoading(true);
     try {
